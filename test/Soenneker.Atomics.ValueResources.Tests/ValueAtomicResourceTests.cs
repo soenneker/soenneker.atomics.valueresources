@@ -9,6 +9,64 @@ namespace Soenneker.Atomics.ValueResources.Tests;
 public sealed class ValueAtomicResourceTests
 {
     [Test]
+    public async Task Span_state_is_consumed_before_asynchronous_cleanup()
+    {
+        ValueAtomicResource<string> resource = default;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask Cleanup(string _) => new(release.Task);
+        string? first = resource.GetOrCreate("first".AsSpan(), static text => text.ToString(), Cleanup);
+        ValueTask reset = resource.Reset("next".AsSpan(), static text => text.ToString(), Cleanup);
+        bool pending = !reset.IsCompleted;
+        release.SetResult();
+        await reset;
+        await Assert.That(first).IsEqualTo("first");
+        await Assert.That(pending).IsTrue();
+        await Assert.That(resource.TryGet()).IsEqualTo("next");
+        await resource.DisposeAsync(Cleanup);
+    }
+
+    [Test]
+    public async Task Blocking_disposal_waits_for_a_failed_task_and_suppresses_the_failure()
+    {
+        ValueAtomicResource<object> resource = default;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask Cleanup(object _)
+        {
+            started.SetResult();
+            return new ValueTask(release.Task);
+        }
+
+        resource.GetOrCreate(static () => new object(), Cleanup);
+        Task disposal = Task.Run(() => resource.Dispose(Cleanup));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        bool pending = !disposal.IsCompleted;
+        release.SetException(new InvalidOperationException());
+        await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.That(pending).IsTrue();
+        await Assert.That(resource.IsDisposed).IsTrue();
+    }
+
+    [Test]
+    public async Task Repeated_resets_consume_each_cleanup_once_even_after_failure()
+    {
+        ValueAtomicResource<object> resource = default;
+        resource.GetOrCreate(static () => new object(), static _ => default);
+        for (int i = 0; i < 64; i++)
+        {
+            var source = new CleanupSource();
+            ValueTask reset = resource.Reset(static () => new object(), _ => source.Task);
+            await source.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            source.Complete();
+            await reset;
+            await Assert.That(source.Consumptions).IsEqualTo(1);
+            await resource.Reset(static () => new object(), static _ => ValueTask.FromException(new InvalidOperationException()));
+        }
+
+        await resource.DisposeAsync(static _ => default);
+    }
+
+    [Test]
     public async Task Default_creation_reset_and_terminal_disposal()
     {
         ValueAtomicResource<object> resource = default;

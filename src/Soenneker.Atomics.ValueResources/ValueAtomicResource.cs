@@ -51,6 +51,7 @@ public struct ValueAtomicResource<T> where T : class
     /// <remarks>Has the same publication, failure, and teardown behavior as <see cref="GetOrCreate(Func{T}, Func{T, ValueTask})"/>.</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T? GetOrCreate<TState>(TState state, Func<TState, T> factory, Func<T, ValueTask> teardown)
+        where TState : allows ref struct
     {
         ArgumentNullException.ThrowIfNull(factory);
         ArgumentNullException.ThrowIfNull(teardown);
@@ -90,6 +91,7 @@ public struct ValueAtomicResource<T> where T : class
     /// <summary>Resets the resource with caller-supplied state, allowing a static factory without a closure.</summary>
     /// <remarks>Has the same publication, failure, and teardown behavior as <see cref="Reset(Func{T}, Func{T, ValueTask})"/>.</remarks>
     public ValueTask Reset<TState>(TState state, Func<TState, T> factory, Func<T, ValueTask> teardown)
+        where TState : allows ref struct
     {
         ArgumentNullException.ThrowIfNull(factory);
         ArgumentNullException.ThrowIfNull(teardown);
@@ -121,12 +123,7 @@ public struct ValueAtomicResource<T> where T : class
     /// <remarks>Repeated calls are no-ops and do not wait for cleanup initiated by earlier calls.</remarks>
     public ValueTask DisposeAsync(Func<T, ValueTask> teardown)
     {
-        ArgumentNullException.ThrowIfNull(teardown);
-        // Avoid a locked write (and cache-line invalidation) after terminal disposal.
-        if (IsDisposed)
-            return default;
-
-        T? value = Unwrap(Interlocked.Exchange(ref _value, ValueAtomicResourceSentinel.Disposed));
+        T? value = Detach(teardown);
         return value is null ? default : Teardown(value, teardown);
     }
 
@@ -134,11 +131,17 @@ public struct ValueAtomicResource<T> where T : class
     /// <remarks>Prefer asynchronous disposal when teardown may capture the caller's synchronization context.</remarks>
     public void Dispose(Func<T, ValueTask> teardown)
     {
-        ValueTask pending = DisposeAsync(teardown);
-        if (pending.IsCompletedSuccessfully)
-            pending.GetAwaiter().GetResult();
-        else
-            pending.AsTask().GetAwaiter().GetResult();
+        T? value = Detach(teardown);
+        if (value is not null)
+            Teardown(value, teardown, wait: true);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private T? Detach(Func<T, ValueTask> teardown)
+    {
+        ArgumentNullException.ThrowIfNull(teardown);
+        // Repeated disposal only needs a read of the terminal sentinel.
+        return IsDisposed ? null : Unwrap(Interlocked.Exchange(ref _value, ValueAtomicResourceSentinel.Disposed));
     }
 
     private static T RequireValue(T? value) => value ?? throw new InvalidOperationException("The resource factory returned null.");
@@ -148,22 +151,36 @@ public struct ValueAtomicResource<T> where T : class
         // Only null, T, or the sentinel can enter the private slot; no runtime type check is needed.
         ReferenceEquals(value, ValueAtomicResourceSentinel.Disposed) ? null : Unsafe.As<T>(value);
 
-    private static ValueTask Teardown(T value, Func<T, ValueTask> teardown)
+    private static ValueTask Teardown(T value, Func<T, ValueTask> teardown, bool wait = false)
     {
+        Task cleanup;
         try
         {
             ValueTask pending = teardown(value);
-            if (!pending.IsCompletedSuccessfully)
+            if (pending.IsCompleted)
+            {
+                pending.GetAwaiter().GetResult();
+                return default;
+            }
+
+            if (!wait)
                 return AwaitTeardown(pending);
-            pending.GetAwaiter().GetResult();
+
+            // Block on the original task when possible. A source-backed ValueTask
+            // needs one conversion to support blocking until completion.
+            cleanup = pending.AsTask();
         }
         catch
         {
             // Cleanup is best effort, including synchronous callback failures.
+            return default;
         }
+
+        cleanup.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
         return default;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask AwaitTeardown(ValueTask pending)
     {
         try { await pending.ConfigureAwait(false); }
