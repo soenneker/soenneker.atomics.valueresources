@@ -23,15 +23,15 @@ public struct ValueAtomicResource<T> where T : class
     private object? _value;
 
     /// <summary>Gets whether this resource has been permanently disposed.</summary>
-    public bool IsDisposed
+    public readonly bool IsDisposed
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => ReferenceEquals(Volatile.Read(ref _value), ValueAtomicResourceSentinel.Disposed);
+        get => ReferenceEquals(Volatile.Read(in _value), ValueAtomicResourceSentinel.Disposed);
     }
 
     /// <summary>Returns the current resource, or null if uninitialized or disposed.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public T? TryGet() => Unwrap(Volatile.Read(ref _value));
+    public readonly T? TryGet() => Unwrap(Volatile.Read(in _value));
 
     /// <summary>Returns the current resource, creating it if necessary, or null if disposed.</summary>
     /// <remarks>
